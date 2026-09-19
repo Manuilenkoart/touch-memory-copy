@@ -12,6 +12,15 @@ Mode currentMode = MODE_READ;
 byte keyID[8];
 byte targetID[8];
 
+void printModeStatus();
+void processReadMode();
+void processWriteMode();
+bool readRomDirect(byte *buffer);
+void handleSerialInput();
+void printHexFormatted(byte *arr);
+void write_rw1990(byte *new_id);
+void waitForKeyRemoval();
+
 void setup() {
   Serial.begin(115200);
   delay(500);
@@ -50,11 +59,10 @@ void loop() {
     processWriteMode();
   }
 
-  ibutton.reset();
-  delay(1000);
+  // Чекаємо зняття ключа, щоб не спамити Serial і не повторювати запис
+  waitForKeyRemoval();
 }
 
-// Виведення статусу поточного режиму
 void printModeStatus() {
   if (currentMode == MODE_READ) {
     Serial.println("\n[РЕЖИМ]: ЗЧИТУВАННЯ. Прикладіть ключ для аналізу...");
@@ -65,7 +73,6 @@ void printModeStatus() {
   }
 }
 
-// Логіка роботи в режимі зчитування
 void processReadMode() {
   Serial.println("\n---------------------------------------------");
   Serial.print("ROM-код ключа: ");
@@ -87,37 +94,31 @@ void processReadMode() {
   Serial.println("---------------------------------------------");
 }
 
-// Допоміжна функція прямого зчитування ключа без розшуку на шині
 bool readRomDirect(byte *buffer) {
   if (!ibutton.reset()) {
-    return false; // Ключ не дав імпульс присутності (Presence Pulse)
+    return false;
   }
-  ibutton.write(0x33); // Команда READ ROM (пряме зчитування для єдиного пристрою)
+  ibutton.write(0x33); // READ ROM
   for (int i = 0; i < 8; i++) {
     buffer[i] = ibutton.read();
   }
-  return (OneWire::crc8(buffer, 7) == buffer[7]); // Перевірка CRC
+  return (OneWire::crc8(buffer, 7) == buffer[7]);
 }
 
-// Оновлена логіка запису та верифікації
 void processWriteMode() {
   Serial.println("\n---------------------------------------------");
   Serial.println("Спроба запису на прикладений ключ...");
 
   byte initialID[8];
-  // Зчитуємо початковий стан ключа напряму
   if (!readRomDirect(initialID)) {
     Serial.println("\n[ПОМИЛКА]: Ключ не відповідає перед початком запису.");
     return;
   }
 
-  // Виконуємо запис
   write_rw1990(targetID);
 
-  // Невелика затримка для стабілізації EEPROM заготовки
   delay(150);
 
-  // Прямо зчитуємо новий ID ключа
   byte verifyID[8];
   if (!readRomDirect(verifyID)) {
     Serial.println("\n[ПОМИЛКА ЗАПИСУ]: Ключ перестало бути видно на шині!");
@@ -125,7 +126,6 @@ void processWriteMode() {
     return;
   }
 
-  // Перевіряємо збіг
   bool match = true;
   for (int i = 0; i < 8; i++) {
     if (verifyID[i] != targetID[i]) {
@@ -164,7 +164,6 @@ void processWriteMode() {
   }
 }
 
-// Парсинг та валідація команд з консолі
 void handleSerialInput() {
   if (!Serial.available()) return;
 
@@ -173,19 +172,16 @@ void handleSerialInput() {
 
   if (input.length() == 0) return;
 
-  // Команда 'r' - увімкнути режим зчитування
   if (input.equalsIgnoreCase("r")) {
     currentMode = MODE_READ;
     printModeStatus();
     return;
   }
 
-  // Команда 'r: ID' - перемикання у режим запису
   if (input.startsWith("r:") || input.startsWith("R:")) {
     String payload = input.substring(2);
     payload.trim();
 
-    // ВАЛІДАЦІЯ 1: Введено r: без ID
     if (payload.length() == 0) {
       Serial.println("\n[ПОМИЛКА ВАЛІДАЦІЇ]: Введено 'r:', але ID відсутній!");
       Serial.println("  -> Правильний формат: r: 01 6C 04 5B 00 00 00 D0");
@@ -193,7 +189,6 @@ void handleSerialInput() {
       return;
     }
 
-    // Видаляємо пробіли та тире
     String cleanHex = "";
     for (size_t i = 0; i < payload.length(); i++) {
       if (payload[i] != ' ' && payload[i] != '-') {
@@ -201,7 +196,6 @@ void handleSerialInput() {
       }
     }
 
-    // ВАЛІДАЦІЯ 2: Перевірка довжини
     if (cleanHex.length() != 16) {
       Serial.print("\n[ПОМИЛКА ВАЛІДАЦІЇ]: Невірна довжина ID! Очікується 16 HEX символів (8 байт), але отримано: ");
       Serial.println(cleanHex.length());
@@ -209,7 +203,6 @@ void handleSerialInput() {
       return;
     }
 
-    // ВАЛІДАЦІЯ 3: Перевірка НЕХ-символів та конвертація
     byte parsedBytes[8];
     for (int i = 0; i < 8; i++) {
       String byteStr = cleanHex.substring(i * 2, i * 2 + 2);
@@ -224,10 +217,9 @@ void handleSerialInput() {
       parsedBytes[i] = (byte)val;
     }
 
-    // ВАЛІДАЦІЯ 4: Перевірка контрольної суми (CRC)
     byte calculatedCRC = OneWire::crc8(parsedBytes, 7);
     if (calculatedCRC != parsedBytes[7]) {
-      Serial.println("\n[ПОМИЛКА ВАЛІДАЦІЇ]: Введений ID має некоректну контрольную суму (CRC)!");
+      Serial.println("\n[ПОМИЛКА ВАЛІДАЦІЇ]: Введений ID має некоректну контрольну суму (CRC)!");
       Serial.print("  -> Зчитаний останній байт CRC: 0x");
       if (parsedBytes[7] < 16) Serial.print("0");
       Serial.println(parsedBytes[7], HEX);
@@ -238,7 +230,6 @@ void handleSerialInput() {
       return;
     }
 
-    // Якщо всі валідації успішні — зберігаємо ID та перемикаємо режим
     for (int i = 0; i < 8; i++) {
       targetID[i] = parsedBytes[i];
     }
@@ -248,7 +239,6 @@ void handleSerialInput() {
     return;
   }
 
-  // Обробка невідомих команд
   Serial.print("\n[ПОМИЛКА ВАЛІДАЦІЇ]: Невідома команда '");
   Serial.print(input);
   Serial.println("'!");
@@ -256,7 +246,6 @@ void handleSerialInput() {
   Serial.println("  -> Введіть 'r: <ID>' для запису коду.");
 }
 
-// Форматоване виведення байтів
 void printHexFormatted(byte *arr) {
   for (uint8_t i = 0; i < 8; i++) {
     if (arr[i] < 16) Serial.print("0");
@@ -265,34 +254,42 @@ void printHexFormatted(byte *arr) {
   }
 }
 
-// Низькорівневий запис на RW1990
+// Запис RW1990 / RW1990.1 / TM08 (тип V1):
+// протокол як у iButtonTag::writeCodeCommon(..., 0xD1, invert=true):
+// 0xD1 + bit0 → 0xD5 + інвертовані байти (write_bit + 10 ms) → 0xD1 + bit1
 void write_rw1990(byte *new_id) {
   ibutton.reset();
   ibutton.skip();
-  ibutton.write(0xD1); // Дозвіл запису
-
-  digitalWrite(PIN_1WIRE, LOW);
-  pinMode(PIN_1WIRE, OUTPUT);
-  delayMicroseconds(60);
-  pinMode(PIN_1WIRE, INPUT);
-  digitalWrite(PIN_1WIRE, HIGH);
+  ibutton.write(0xD1);
+  ibutton.write_bit(0); // дозвіл запису
   delay(10);
 
   ibutton.reset();
   ibutton.skip();
-  ibutton.write(0xD5); // Команда запису пам'яті
+  ibutton.write(0xD5);
 
   for (byte i = 0; i < 8; i++) {
-    byte b = new_id[i];
+    byte b = ~new_id[i];
     for (byte bit = 0; bit < 8; bit++) {
       ibutton.write_bit(b & 1);
       delay(10);
-      b = b >> 1;
+      b >>= 1;
     }
   }
 
   ibutton.reset();
   ibutton.skip();
   ibutton.write(0xD1);
-  ibutton.write_bit(1); // Заборонити запис
+  ibutton.write_bit(1); // заборонити запис
+  delay(10);
+}
+
+void waitForKeyRemoval() {
+  ibutton.reset_search();
+  // Presence pulse зникає, коли ключ знято зі зчитувача
+  while (ibutton.reset()) {
+    delay(50);
+  }
+  delay(150);
+  ibutton.reset_search();
 }
