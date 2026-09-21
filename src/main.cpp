@@ -1,8 +1,10 @@
 #include <Arduino.h>
-
+#include <ESP8266WiFi.h>
 #include <OneWire.h>
 
 #define PIN_1WIRE 4 // Пін D2 (GPIO4) на ESP8266
+#define WAIT_HINT_MS 2000
+#define READ_ATTEMPTS 6
 
 OneWire ibutton(PIN_1WIRE);
 
@@ -11,22 +13,45 @@ Mode currentMode = MODE_READ;
 
 byte keyID[8];
 byte targetID[8];
+unsigned long lastWaitHintMs = 0;
+uint8_t romFailStreak = 0;
 
 void printModeStatus();
 void processReadMode();
 void processWriteMode();
 bool readRomDirect(byte *buffer);
+bool readKeyId(byte *buffer);
+bool confirmPresence();
 void handleSerialInput();
-void printHexFormatted(byte *arr);
-void write_rw1990(byte *new_id);
+void printHexFormatted(const byte *arr);
 void waitForKeyRemoval();
+void printWaitingHint();
+void printRomFailure(const byte *buffer);
+bool readRomRaw(byte *buffer);
+bool idsEqual(const byte *a, const byte *b);
+void progWriteBit(bool oneBit);
+void progWriteByte(byte value);
+void writeKeyProtocol(const byte *new_id, uint8_t enableCmd, bool invert);
+int8_t detectRw1990Type();
+bool tryWriteAndVerify(const byte *new_id, byte *verify_id);
 
 void setup() {
+  // WiFi ламає мікросекундний таймінг 1-Wire на ESP8266
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_OFF);
+  WiFi.forceSleepBegin();
+  delay(10);
+
+  // ESP8266: після INPUT пін може лишитись OPEN_DRAIN — скинути в NORMAL
+  pinMode(PIN_1WIRE, OUTPUT);
+  digitalWrite(PIN_1WIRE, HIGH);
+
   Serial.begin(115200);
   delay(500);
   Serial.println("\n=============================================");
   Serial.println("   ESP8266 Touch Memory Smart Reader/Writer   ");
   Serial.println("=============================================");
+  Serial.println("WiFi: OFF (для стабільного 1-Wire)");
   Serial.println("Команди:");
   Serial.println("  r                 - Увімкнути режим ЗЧИТУВАННЯ");
   Serial.println("  r: <HEX_ID>       - Записати вказаний ID на ключ");
@@ -38,20 +63,29 @@ void setup() {
 void loop() {
   handleSerialInput();
 
-  // Пошук ключа на зчитувачі
-  if (!ibutton.search(keyID)) {
-    ibutton.reset_search();
+  if (!confirmPresence()) {
+    romFailStreak = 0;
+    printWaitingHint();
     delay(100);
     return;
   }
 
-  // Перевірка CRC зчитаного ключа
-  if (OneWire::crc8(keyID, 7) != keyID[7]) {
-    Serial.println("\n[!] ПОМИЛКА: Невірна контрольна сума (CRC) ключа! Поганий контакт.");
-    ibutton.reset();
-    delay(500);
+  // Контакт щойно з’явився — дати шині стабілізуватись
+  delay(80);
+
+  if (!readKeyId(keyID)) {
+    romFailStreak++;
+    if (romFailStreak == 1 || (romFailStreak % 5) == 0) {
+      printRomFailure(keyID);
+    }
+    delay(250);
     return;
   }
+
+  romFailStreak = 0;
+  Serial.print("\n[+] Ключ розпізнано: ");
+  printHexFormatted(keyID);
+  Serial.println();
 
   if (currentMode == MODE_READ) {
     processReadMode();
@@ -59,22 +93,104 @@ void loop() {
     processWriteMode();
   }
 
-  // Чекаємо зняття ключа, щоб не спамити Serial і не повторювати запис
   waitForKeyRemoval();
+  lastWaitHintMs = 0;
+  printModeStatus();
+}
+
+bool confirmPresence() {
+  // Два presence підряд — відсікає хибні спрацьовування на шумі
+  if (!ibutton.reset()) return false;
+  delayMicroseconds(200);
+  return ibutton.reset() != 0;
+}
+
+void printWaitingHint() {
+  unsigned long now = millis();
+  if (now - lastWaitHintMs < WAIT_HINT_MS) return;
+  lastWaitHintMs = now;
+
+  if (currentMode == MODE_WRITE) {
+    Serial.print("[...] Очікую ключ для ЗАПИСУ (presence немає). Ціль: ");
+    printHexFormatted(targetID);
+    Serial.println();
+  } else {
+    Serial.println("[...] Очікую ключ для ЗЧИТУВАННЯ (presence немає).");
+  }
 }
 
 void printModeStatus() {
   if (currentMode == MODE_READ) {
-    Serial.println("\n[РЕЖИМ]: ЗЧИТУВАННЯ. Прикладіть ключ для аналізу...");
+    Serial.println("\n[РЕЖИМ]: ЗЧИТУВАННЯ. Прикладіть ключ...");
   } else {
-    Serial.print("\n[РЕЖИМ]: ЗАПИС. Прикладіть заготовку (RW1990) для запису коду: ");
+    Serial.print("\n[РЕЖИМ]: ЗАПИС. Прикладіть заготовку RW1990. Ціль: ");
     printHexFormatted(targetID);
     Serial.println();
   }
+  lastWaitHintMs = 0;
+}
+
+void printRomFailure(const byte *buffer) {
+  Serial.println("\n[!] Presence є, але ROM невалідний.");
+  Serial.print("    Сирі байти: ");
+  printHexFormatted(buffer);
+  Serial.print("  CRC calc=0x");
+  byte crc = OneWire::crc8(buffer, 7);
+  if (crc < 16) Serial.print("0");
+  Serial.println(crc, HEX);
+
+  bool allFf = true;
+  bool allZero = true;
+  for (uint8_t i = 0; i < 8; i++) {
+    if (buffer[i] != 0xFF) allFf = false;
+    if (buffer[i] != 0x00) allZero = false;
+  }
+
+  if (allFf) {
+    Serial.println("    Діагноз: усі 0xFF — немає відповіді з шини (підтяжка/GND/контакт).");
+  } else if (allZero) {
+    Serial.println("    Діагноз: усі 0x00 — коротке замикання Data↔GND.");
+  } else {
+    Serial.println("    Діагноз: сміття/битий CRC — шум або слабкий pull-up (спробуй 2.2кΩ до 3.3/5V).");
+  }
+  Serial.print("    Спроба #");
+  Serial.println(romFailStreak);
+}
+
+bool readRomRaw(byte *buffer) {
+  if (!ibutton.reset()) {
+    for (uint8_t i = 0; i < 8; i++) buffer[i] = 0xFF;
+    return false;
+  }
+  ibutton.write(0x33);
+  for (uint8_t i = 0; i < 8; i++) {
+    buffer[i] = ibutton.read();
+  }
+  return true;
+}
+
+bool readKeyId(byte *buffer) {
+  // Один ключ: READ ROM надійніший і коротший за search
+  for (uint8_t i = 0; i < READ_ATTEMPTS; i++) {
+    if (readRomDirect(buffer)) return true;
+    delay(20);
+  }
+
+  ibutton.reset_search();
+  for (uint8_t i = 0; i < 3; i++) {
+    if (ibutton.search(buffer)) {
+      if (OneWire::crc8(buffer, 7) == buffer[7]) return true;
+    }
+    ibutton.reset_search();
+    delay(20);
+  }
+
+  readRomRaw(buffer); // сирі байти для діагностики
+  return false;
 }
 
 void processReadMode() {
-  Serial.println("\n---------------------------------------------");
+  Serial.println("---------------------------------------------");
   Serial.print("ROM-код ключа: ");
   printHexFormatted(keyID);
   Serial.println();
@@ -92,76 +208,107 @@ void processReadMode() {
   printHexFormatted(keyID);
   Serial.println();
   Serial.println("---------------------------------------------");
+  Serial.println("Зніміть ключ зі зчитувача.");
 }
 
 bool readRomDirect(byte *buffer) {
-  if (!ibutton.reset()) {
-    return false;
-  }
-  ibutton.write(0x33); // READ ROM
-  for (int i = 0; i < 8; i++) {
-    buffer[i] = ibutton.read();
-  }
+  if (!readRomRaw(buffer)) return false;
   return (OneWire::crc8(buffer, 7) == buffer[7]);
 }
 
 void processWriteMode() {
-  Serial.println("\n---------------------------------------------");
-  Serial.println("Спроба запису на прикладений ключ...");
+  Serial.println("---------------------------------------------");
+  Serial.println("[1/5] Зчитую поточний ID перед записом...");
 
   byte initialID[8];
-  if (!readRomDirect(initialID)) {
-    Serial.println("\n[ПОМИЛКА]: Ключ не відповідає перед початком запису.");
-    return;
-  }
-
-  write_rw1990(targetID);
-
-  delay(150);
-
-  byte verifyID[8];
-  if (!readRomDirect(verifyID)) {
-    Serial.println("\n[ПОМИЛКА ЗАПИСУ]: Ключ перестало бути видно на шині!");
-    Serial.println("  -> Причина: Фізично втрачено контакт або заготовка зависла під час запису.");
-    return;
-  }
-
-  bool match = true;
-  for (int i = 0; i < 8; i++) {
-    if (verifyID[i] != targetID[i]) {
-      match = false;
+  bool gotInitial = false;
+  for (uint8_t i = 0; i < READ_ATTEMPTS; i++) {
+    if (readRomDirect(initialID)) {
+      gotInitial = true;
       break;
     }
+    delay(20);
+  }
+  if (!gotInitial) {
+    Serial.println("[ПОМИЛКА]: Ключ не відповідає перед початком запису.");
+    return;
+  }
+  Serial.print("      Було: ");
+  printHexFormatted(initialID);
+  Serial.println();
+
+  Serial.println("[2/5] Визначаю тип болванки...");
+  int8_t keyType = detectRw1990Type();
+  if (keyType == 1) Serial.println("      Детект: RW1990 V1 (0xD1, invert)");
+  else if (keyType == 2) Serial.println("      Детект: RW1990 V2 (0x1D, no invert)");
+  else if (keyType == 0) Serial.println("      Детект: невідомий — спробую V1, потім V2");
+  else Serial.println("      Детект: ключ зник під час тесту");
+
+  byte verifyID[8];
+  bool success = false;
+  const char *usedProto = "";
+
+  // Порядок спроб залежно від детекту
+  uint8_t cmds[3];
+  bool inverts[3];
+  const char *names[3];
+  uint8_t nAttempts = 0;
+
+  if (keyType == 2) {
+    cmds[nAttempts] = 0x1D; inverts[nAttempts] = false; names[nAttempts++] = "V2";
+    cmds[nAttempts] = 0xD1; inverts[nAttempts] = true;  names[nAttempts++] = "V1";
+  } else if (keyType == 1) {
+    cmds[nAttempts] = 0xD1; inverts[nAttempts] = true;  names[nAttempts++] = "V1";
+    cmds[nAttempts] = 0x1D; inverts[nAttempts] = false; names[nAttempts++] = "V2";
+  } else {
+    cmds[nAttempts] = 0xD1; inverts[nAttempts] = true;  names[nAttempts++] = "V1";
+    cmds[nAttempts] = 0x1D; inverts[nAttempts] = false; names[nAttempts++] = "V2";
+    cmds[nAttempts] = 0xC1; inverts[nAttempts] = false; names[nAttempts++] = "TM01";
   }
 
-  if (match) {
-    Serial.println("\n[УСПІХ!]: Ключ успішно записано та верифіковано!");
-    Serial.print("Новий ID ключа: ");
+  for (uint8_t a = 0; a < nAttempts; a++) {
+    Serial.print("[3/5] Запис протоколом ");
+    Serial.print(names[a]);
+    Serial.println(" (тримайте ключ ~1 с)...");
+    writeKeyProtocol(targetID, cmds[a], inverts[a]);
+
+    Serial.println("[4/5] Верифікація...");
+    if (tryWriteAndVerify(targetID, verifyID)) {
+      success = true;
+      usedProto = names[a];
+      break;
+    }
+    Serial.print("      Після ");
+    Serial.print(names[a]);
+    Serial.print(": ");
     printHexFormatted(verifyID);
-    Serial.println("\n\nАвтоматичне повернення в режим ЗЧИТУВАННЯ.");
+    Serial.println(" — не збіг, наступний протокол...");
+  }
+
+  if (success) {
+    Serial.println("\n[УСПІХ!]: Ключ записано та верифіковано!");
+    Serial.print("Протокол: ");
+    Serial.println(usedProto);
+    Serial.print("Новий ID: ");
+    printHexFormatted(verifyID);
+    Serial.println("\nПовернення в режим ЗЧИТУВАННЯ.");
     currentMode = MODE_READ;
-    printModeStatus();
   } else {
-    Serial.println("\n[ПОМИЛКА ЗАПИСУ]: Верифікація НЕ пройшла!");
+    Serial.println("\n[ПОМИЛКА ЗАПИСУ]: жоден протокол не змінив ID.");
     Serial.print("  Очікували: "); printHexFormatted(targetID); Serial.println();
     Serial.print("  Отримали:  "); printHexFormatted(verifyID); Serial.println();
-
-    bool changed = false;
-    for (int i = 0; i < 8; i++) {
-      if (verifyID[i] != initialID[i]) changed = true;
-    }
-
-    if (!changed) {
-      Serial.println("\n  --- РОЗШИФРОВКА ПОМИЛКИ ---");
-      Serial.println("  1. Код ключа взагалі НЕ змінився.");
-      Serial.println("  2. Найімовірніше, цей ключ — ОРИГІНАЛ DS1990A (Read-Only) або болванка іншого типу (TM-01A / UK2007).");
-      Serial.println("  3. Також можливо, що підтягуючий резистор занадто великий для 3.3V.");
+    Serial.println("\n  --- РОЗШИФРОВКА ---");
+    if (idsEqual(verifyID, initialID)) {
+      Serial.println("  ID взагалі не змінився.");
+      Serial.println("  1) Переставте pull-up 4.7кΩ з 3V3 на пін 5V (USB).");
+      Serial.println("     Читання на 3.3V ок, запис EEPROM часто потребує 5V.");
+      Serial.println("  2) Або поставте 2.2кΩ замість 4.7кΩ на 3V3.");
+      Serial.println("  3) Якщо й так — болванка read-only / інший чип.");
     } else {
-      Serial.println("\n  --- РОЗШИФРОВКА ПОМИЛКИ ---");
-      Serial.println("  1. ID змінився частково (записався з помилками).");
-      Serial.println("  2. Причина: Просідання напруги під час фіксації бітів.");
+      Serial.println("  ID змінився частково — мало струму (поставте pull-up на 5V).");
     }
   }
+  Serial.println("Зніміть ключ зі зчитувача.");
 }
 
 void handleSerialInput() {
@@ -235,6 +382,7 @@ void handleSerialInput() {
     }
 
     currentMode = MODE_WRITE;
+    Serial.println("\n[OK] Команда прийнята, режим ЗАПИСУ активний.");
     printModeStatus();
     return;
   }
@@ -246,7 +394,7 @@ void handleSerialInput() {
   Serial.println("  -> Введіть 'r: <ID>' для запису коду.");
 }
 
-void printHexFormatted(byte *arr) {
+void printHexFormatted(const byte *arr) {
   for (uint8_t i = 0; i < 8; i++) {
     if (arr[i] < 16) Serial.print("0");
     Serial.print(arr[i], HEX);
@@ -254,41 +402,109 @@ void printHexFormatted(byte *arr) {
   }
 }
 
-// Запис RW1990 / RW1990.1 / TM08 (тип V1):
-// протокол як у iButtonTag::writeCodeCommon(..., 0xD1, invert=true):
-// 0xD1 + bit0 → 0xD5 + інвертовані байти (write_bit + 10 ms) → 0xD1 + bit1
-void write_rw1990(byte *new_id) {
-  ibutton.reset();
-  ibutton.skip();
-  ibutton.write(0xD1);
-  ibutton.write_bit(0); // дозвіл запису
+bool idsEqual(const byte *a, const byte *b) {
+  for (uint8_t i = 0; i < 8; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
+void progWriteBit(bool oneBit) {
+  noInterrupts();
+  pinMode(PIN_1WIRE, OUTPUT);
+  digitalWrite(PIN_1WIRE, LOW);
+  if (oneBit) {
+    delayMicroseconds(10);
+  } else {
+    delayMicroseconds(60);
+  }
+  digitalWrite(PIN_1WIRE, HIGH);
+  interrupts();
   delay(10);
+}
 
-  ibutton.reset();
-  ibutton.skip();
+void progWriteByte(byte value) {
+  for (uint8_t i = 0; i < 8; i++) {
+    progWriteBit(value & 0x01);
+    value >>= 1;
+  }
+}
+
+// Без Skip ROM — як iButtonTag (клони часто не розуміють 0xCC)
+void writeKeyProtocol(const byte *new_id, uint8_t enableCmd, bool invert) {
+  if (!ibutton.reset()) return;
+  ibutton.write(enableCmd);
+  progWriteBit(invert ? false : true);
+
+  if (!ibutton.reset()) return;
   ibutton.write(0xD5);
-
-  for (byte i = 0; i < 8; i++) {
-    byte b = ~new_id[i];
-    for (byte bit = 0; bit < 8; bit++) {
-      ibutton.write_bit(b & 1);
-      delay(10);
-      b >>= 1;
-    }
+  for (uint8_t i = 0; i < 8; i++) {
+    progWriteByte(invert ? (byte)(~new_id[i]) : new_id[i]);
   }
 
-  ibutton.reset();
-  ibutton.skip();
+  if (!ibutton.reset()) return;
+  ibutton.write(enableCmd);
+  progWriteBit(invert ? true : false);
+}
+
+int8_t detectRw1990Type() {
+  if (!ibutton.reset()) return -1;
   ibutton.write(0xD1);
-  ibutton.write_bit(1); // заборонити запис
-  delay(10);
+  progWriteBit(true);
+  if (!ibutton.reset()) return -1;
+  ibutton.write(0xB5);
+  if (ibutton.read() == 0xFE) return 1;
+
+  if (!ibutton.reset()) return -1;
+  ibutton.write(0x1D);
+  progWriteBit(true);
+  if (!ibutton.reset()) return -1;
+  ibutton.write(0x1E);
+  if (ibutton.read() == 0xFE) {
+    if (ibutton.reset()) {
+      ibutton.write(0x1D);
+      progWriteBit(false);
+    }
+    return 2;
+  }
+  return 0;
+}
+
+bool tryWriteAndVerify(const byte *new_id, byte *verify_id) {
+  delay(150);
+  bool gotVerify = false;
+  for (uint8_t i = 0; i < READ_ATTEMPTS; i++) {
+    if (readRomDirect(verify_id)) {
+      gotVerify = true;
+      break;
+    }
+    delay(30);
+  }
+  if (!gotVerify) {
+    for (uint8_t i = 0; i < 8; i++) verify_id[i] = 0xFF;
+    return false;
+  }
+  return idsEqual(verify_id, new_id);
 }
 
 void waitForKeyRemoval() {
   ibutton.reset_search();
-  // Presence pulse зникає, коли ключ знято зі зчитувача
+  unsigned long lastMsg = 0;
+  bool announced = false;
+
   while (ibutton.reset()) {
+    handleSerialInput();
+    unsigned long now = millis();
+    if (!announced || now - lastMsg >= WAIT_HINT_MS) {
+      Serial.println("[...] Ключ досі на шині — зніміть його, щоб продовжити.");
+      lastMsg = now;
+      announced = true;
+    }
     delay(50);
+  }
+
+  if (announced) {
+    Serial.println("[OK] Ключ знято.");
   }
   delay(150);
   ibutton.reset_search();
