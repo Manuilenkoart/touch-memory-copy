@@ -57,14 +57,14 @@ void setup() {
   Serial.begin(115200);
   delay(500);
   Serial.println("\n=============================================");
-  Serial.println("   ESP8266 Touch Memory Smart Reader/Writer   ");
+  Serial.println("  Touch Memory Copy — TM08 / RW1990.1");
   Serial.println("=============================================");
   Serial.println("WiFi: OFF (для стабільного 1-Wire)");
-  Serial.println("Підтяжка: 2.2–4.7кΩ Data→3V3 (читання). Для запису можна →VU,");
-  Serial.println("  але тоді бажано ~220Ω послідовно в лінії Data до ESP.");
+  Serial.println("Підтяжка: 2.2–4.7кΩ Data→VU(5V), читання і запис.");
+  Serial.println("  ~220Ω послідовно в лінії Data до ESP.");
   Serial.println("Команди:");
   Serial.println("  r                 - Увімкнути режим ЗЧИТУВАННЯ");
-  Serial.println("  r: <HEX_ID>       - Записати вказаний ID на ключ");
+  Serial.println("  r: <HEX_ID>       - Записати ID на болванку TM08/RW1990");
   Serial.println("Приклад команди: r: 01 6C 04 5B 00 00 00 D0");
   Serial.println("=============================================\n");
   printModeStatus();
@@ -139,7 +139,7 @@ void printModeStatus() {
   if (currentMode == MODE_READ) {
     Serial.println("\n[РЕЖИМ]: ЗЧИТУВАННЯ. Прикладіть ключ...");
   } else {
-    Serial.print("\n[РЕЖИМ]: ЗАПИС. Прикладіть заготовку RW1990. Ціль: ");
+    Serial.print("\n[РЕЖИМ]: ЗАПИС. Прикладіть болванку TM08/RW1990. Ціль: ");
     printHexFormatted(targetID);
     Serial.println();
   }
@@ -315,9 +315,9 @@ void processWriteMode() {
     }
   }
 
-  if (keyType == 1) Serial.println("      Детект: RW1990 V1 (0xD1, invert)");
+  if (keyType == 1) Serial.println("      Детект: TM08 / RW1990.1 (0xD1, invert)");
   else if (keyType == 2) Serial.println("      Детект: RW1990 V2 (0x1D, no invert)");
-  else if (keyType == 0) Serial.println("      Детект: невідомий — спробую V1, потім V2");
+  else if (keyType == 0) Serial.println("      Детект: невідомий — спробую TM08/V1, потім V2");
   else Serial.println("      Детект: ключ зник під час тесту");
 
   byte verifyID[8];
@@ -343,12 +343,12 @@ void processWriteMode() {
 
       if (keyType == 2) {
         cmds[nAttempts] = 0x1D; inverts[nAttempts] = false; names[nAttempts++] = "V2";
-        cmds[nAttempts] = 0xD1; inverts[nAttempts] = true;  names[nAttempts++] = "V1";
+        cmds[nAttempts] = 0xD1; inverts[nAttempts] = true;  names[nAttempts++] = "TM08/V1";
       } else if (keyType == 1) {
-        cmds[nAttempts] = 0xD1; inverts[nAttempts] = true;  names[nAttempts++] = "V1";
+        cmds[nAttempts] = 0xD1; inverts[nAttempts] = true;  names[nAttempts++] = "TM08/V1";
         cmds[nAttempts] = 0x1D; inverts[nAttempts] = false; names[nAttempts++] = "V2";
       } else {
-        cmds[nAttempts] = 0xD1; inverts[nAttempts] = true;  names[nAttempts++] = "V1";
+        cmds[nAttempts] = 0xD1; inverts[nAttempts] = true;  names[nAttempts++] = "TM08/V1";
         cmds[nAttempts] = 0x1D; inverts[nAttempts] = false; names[nAttempts++] = "V2";
         cmds[nAttempts] = 0xC1; inverts[nAttempts] = false; names[nAttempts++] = "TM01";
       }
