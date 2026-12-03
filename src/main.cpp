@@ -60,8 +60,8 @@ void setup() {
   Serial.println("  Touch Memory Copy — TM08 / RW1990.1");
   Serial.println("=============================================");
   Serial.println("WiFi: OFF (для стабільного 1-Wire)");
-  Serial.println("Підтяжка: 2.2–4.7кΩ Data→3V3 (читання). Для запису можна →VU,");
-  Serial.println("  але тоді бажано ~220Ω послідовно в лінії Data до ESP.");
+  Serial.println("Підтяжка: 2.2–4.7кΩ Data→VU(5V), читання і запис.");
+  Serial.println("  ~220Ω послідовно в лінії Data до ESP.");
   Serial.println("Команди:");
   Serial.println("  r                 - Увімкнути режим ЗЧИТУВАННЯ");
   Serial.println("  r: <HEX_ID>       - Записати ID на болванку TM08/RW1990");
